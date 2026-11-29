@@ -248,7 +248,14 @@
       var _cur = playerWrap.querySelector('.plyr__time--current');
       if (_cur) _cur.textContent = '0:00';
       var _seek = playerWrap.querySelector('input[data-plyr="seek"]');
-      if (_seek) { try { _seek.value = 0; } catch (e) {} }
+      if (_seek) { try { _seek.value = 0; _seek.setAttribute('aria-valuenow', '0'); _seek.setAttribute('aria-valuetext', '0:00'); } catch (e) {} }
+      // The seek input's aria-valuetext (what a text/accessibility view
+      // reads as the time) only updates on Plyr timeupdate, so it kept
+      // showing the previous clip's duration (round-4: a 01:09 label
+      // survived into the next 00:15 clip's text view even though the
+      // visible displays were reset). Same for the hover tooltip.
+      var _tip = playerWrap.querySelector('.plyr__tooltip');
+      if (_tip) _tip.textContent = '0:00';
     }
   }
 
@@ -599,11 +606,17 @@
       // No Referer: some file hosts refuse a request that carries
       // another site's Referer, even though the file itself is public.
       // Sending no Referer makes the same URL answer.
+      // lastFail (round-4): WHY the last downloadDirect call failed,
+      // so the terminal-failure message can say it instead of silently
+      // resetting — a fast fail must never look like nothing happened.
+      // '' while a download is running / after a success.
+      downloadDirect.lastFail = '';
       var r = await fetch(url, { referrerPolicy: 'no-referrer', signal: ctrl.signal });
       clearTimeout(ttfbTimer);
       lastByteAt = Date.now();
       startWatchdog();
-      if (!r.ok || !r.body) return false;
+      if (!r.ok) { downloadDirect.lastFail = 'http-' + r.status; return false; }
+      if (!r.body) { downloadDirect.lastFail = 'no-body'; return false; }
       // Stream it (instead of one r.blob()) so the button can show real
       // MB/s + % while it downloads. Content-Length is a CORS-safelisted
       // header, so the total is readable cross-origin; without it the
@@ -682,18 +695,18 @@
           }
         }
       }
-      if (!got) return false;
-      if (readErr && !total) return false; // truncated, no size to verify against
+      if (!got) { downloadDirect.lastFail = readErr ? (ctrl.signal.aborted ? 'stalled' : 'cut-off') : 'empty'; return false; }
+      if (readErr && !total) { downloadDirect.lastFail = 'short-read'; return false; } // truncated, no size to verify against
       if (total && got !== total) {
         // Short read (Bluesky live: stream ends at ~96%): do NOT throw
         // the bytes away — resume the missing tail once, then re-check.
         // A still-incomplete file still returns false (never save a
         // broken file); the legacy() retry then re-fetches from 0.
         var tail = await resumeTail();
-        if (!tail || got !== total) return false;
+        if (!tail || got !== total) { downloadDirect.lastFail = 'short-read'; return false; }
       }
       var blob = new Blob(parts, ctype ? { type: ctype } : undefined);
-      if (!blob || !blob.size) return false;
+      if (!blob || !blob.size) { downloadDirect.lastFail = 'empty'; return false; }
       var a = document.createElement('a');
       a.href = URL.createObjectURL(blob);
       a.download = filename;
@@ -702,6 +715,9 @@
       setTimeout(function () { URL.revokeObjectURL(a.href); a.remove(); }, 10000);
       return true;
     } catch (e) {
+      // Fetch rejected (network/CORS) or the watchdog/TTFB timer
+      // aborted it mid-flight: say which, for the terminal message.
+      downloadDirect.lastFail = ctrl.signal.aborted ? 'stalled' : 'no-response';
       return false;
     } finally {
       clearInterval(watchdog);
@@ -2154,7 +2170,7 @@
         // Open the file in a new tab with NO Referer (same reason as
         // downloadDirect). Used for files too big to hold in memory,
         // and when the file host refuses cross-origin reads.
-        var openTab = function () {
+        var openTab = function (noReset) {
           var a = document.createElement('a');
           a.href = f.url;
           a.target = '_blank';
@@ -2165,7 +2181,10 @@
           a.click();
           a.remove();
           btn.textContent = 'Saving…';
-          reset();
+          // noReset (round-4): the terminal-failure caller keeps its
+          // own message on the button instead of this 3s reset — a fast
+          // fail must stay visible, not flash past unnoticed.
+          if (!noReset) reset();
         };
         // Direct download when this quality carries its own link: the
         // browser fetches the file itself. Falls back to the server
@@ -2186,7 +2205,14 @@
               btn.textContent = progressText(done, total, bps);
             }).then(function (ok) {
               if (ok) { btn.textContent = 'Saved ✓'; reset(); }
-              else if (currentClientSide && tries < 2) attempt();
+              // DELAYED RETRY (round-4): a fast fail (fetch rejected /
+              // HTTP error / zero bytes) is usually a transient egress
+              // refusal — re-attempting at once hits the same refusal,
+              // while a few seconds later it often clears (the same
+              // flakiness that stalled Bluesky at 69% in the morning
+              // and failed it with zero bytes at 13:02). The button
+              // keeps showing the last progress meanwhile.
+              else if (currentClientSide && tries < 2) setTimeout(attempt, 3000);
               else if (currentClientSide) {
                 // Terminal failure on a client-side-only platform:
                 // openTab() plays the video in a new tab (the download
@@ -2196,9 +2222,15 @@
                 // 2026-11-29). openTab keeps the anchor click: it is
                 // proven to open the tab, while window.open's popup
                 // behaviour this late after the tap is unverified.
-                openTab();
-                btn.textContent = 'Opened in a new tab — if no file saved, download from that tab';
-                reset();
+                // PERSISTENT MESSAGE (round-4): the old 3s reset made
+                // a fast fail invisible — any observer checking later
+                // saw a plain "Save" button and concluded nothing had
+                // happened (Bluesky live 13:02: zero bytes, <15s
+                // reset, no "Saved ✓", no file). Keep the message on
+                // the button until the next click; only re-enable it.
+                openTab(true);
+                btn.textContent = 'Opened in a new tab — if no file saved, download from that tab' + (downloadDirect.lastFail ? ' (' + downloadDirect.lastFail + ')' : '');
+                setTimeout(function () { btn.disabled = false; }, 3000);
               }
               else serverSave();
             });
