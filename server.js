@@ -2415,27 +2415,37 @@ async function peertubeApiInfo(url, timeoutMs) {
     // separate audio variant and +bestaudio makes yt-dlp fail with
     // "Requested format is not available" (live-verified save 502).
     // Others (echelon) split A/V, so +bestaudio is required there.
-    const hasSeparateAudio = (pl.files || [])
-      .some((f) => f && f.hasAudio && !f.hasVideo);
+    // Combined vs split is a property of EACH VARIANT, not of the
+    // playlist (round-2 fix 2026-11-29): framatube's new video
+    // carries combined video variants (hasVideo+hasAudio, avc+mp4a
+    // in the master) AND a separate audio-only file (res 0) that the
+    // master never references. The old playlist-level check made
+    // those combined variants take 'bestvideo[height<=H]+bestaudio',
+    // which yt-dlp rejects — bestvideo excludes combined variants
+    // (live save 502 in 8.7s; shell repro fails in 7.7s) — and made
+    // the preview fall back to the ffmpeg relay. A variant with audio
+    // of its own takes best[height<=H]; only a genuinely video-only
+    // variant (echelon) takes +bestaudio.
     for (const f of (pl.files || [])) {
       if (!f || !f.hasVideo) continue;
       const h = Number((f.resolution || {}).id) || 0;
       if (!h) continue;
+      const combined = !!(f.hasVideo && f.hasAudio);
       put(h, { id: 'pt-' + h + 'p', label: h + 'p', ext: 'mp4', hasAudio: true,
         filesize: Number(f.size) || 0, note: 'With sound',
         _m3u8: pl.playlistUrl,
         _variantFile: f.fileUrl,
-        _variantCombined: !hasSeparateAudio,
+        _variantCombined: combined,
         // yt-dlp names raw-master variants by bitrate (1778), NOT by
         // resolution — '1080p+bestaudio' is "format not available".
         // The height filter selects the right variant (verified by -F
         // + section downloads). NOTE the verb matters: bestvideo
         // excludes COMBINED variants (they carry audio), so a
-        // combined-only master needs best[height<=H] — bestvideo
+        // combined variant needs best[height<=H] — bestvideo
         // there is "format not available" (live-verified).
-        _ytid: hasSeparateAudio
-          ? 'bestvideo[height<=' + h + ']+bestaudio'
-          : 'best[height<=' + h + ']' });
+        _ytid: combined
+          ? 'best[height<=' + h + ']'
+          : 'bestvideo[height<=' + h + ']+bestaudio' });
     }
   }
   const formats = [...byHeight.values()]
@@ -3539,10 +3549,29 @@ async function ytdlpInfoWithFallbacks(url, opts = {}) {
           // so no unhandled rejection if the client wins and the probe
           // answers later. The yt-dlp process keeps running in the
           // background in that case and is killed by its own timeout.
-          const raced = await Promise.race([
+          // BOT-CHECK RETRY (2026-11-29 round 2): the "Sign in to
+          // confirm you're not a bot" failure is transient per request
+          // — measured on fresh Shorts from this VM, android failed 3
+          // of 8 attempts that way and succeeded on an immediate
+          // re-run of the same video. YT-A 403s today and choc is
+          // blocked from Render, so the own clients are the only leg
+          // that can answer Shorts — moving on to the next client
+          // after one bot-check wastes the best client. One fresh
+          // re-run of the SAME client, same egress; the outer 25s /
+          // 300s cap bounds it, and a timeout-kill (no bot-check
+          // text) is never retried. A second failure rethrows to the
+          // outer catch, which moves on as before.
+          const runClient = () => Promise.race([
             ytdlpJson(url, ci === 0 ? 20000 : pass.timeout, args, pass.allowProxy).then((info) => ({ info })),
             geoWatch.then(() => ({ geo: true })),
           ]);
+          let raced;
+          try {
+            raced = await runClient();
+          } catch (e0) {
+            if (!/not a bot|sign in to confirm/i.test((e0 && e0.detail) || '')) throw e0;
+            raced = await runClient();
+          }
           if (raced.geo) geoThrow();
           const info = raced.info;
           // The probe may have resolved while this client was running.
@@ -4091,7 +4120,18 @@ function youtubeId(url) {
   try {
     const u = new URL(url);
     if (u.hostname === 'youtu.be') return u.pathname.slice(1).split('/')[0] || '';
-    return u.searchParams.get('v') || '';
+    const v = u.searchParams.get('v');
+    if (v) return v;
+    // SHORTS FIX (2026-11-29 round 2): /shorts/<id> (and /embed,
+    // /live, /v) returned '' here, so ytdownloaderTech, y2mateEta,
+    // invidiousChocInfo, ytChain, mirrorInfo and mirrorStreamUrl all
+    // returned null without trying — for Shorts the ONLY working leg
+    // was the own yt-dlp path, which is exactly why Shorts 0-format
+    // while long videos answer (YT-A/choc/mirror all work for
+    // watch?v=). Same pattern as the client's youtubeIdFromUrl,
+    // which already handles these paths.
+    const m = u.pathname.match(/^\/(?:shorts|embed|live|v)\/([A-Za-z0-9_-]{6,})/);
+    return m ? m[1] : '';
   } catch { return ''; }
 }
 
