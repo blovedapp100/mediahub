@@ -27,6 +27,7 @@
 <meta name="twitter:image" content="https://savevideoapp.onrender.com/og-image.png">
 <link rel="icon" type="image/svg+xml" href="/favicon.svg">
 <script type="application/ld+json">{{FAQ_JSON}}</script>
+<script type="application/ld+json">{{BREADCRUMB_JSON}}</script>
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;600;700;800;900&display=swap" rel="stylesheet">
@@ -110,11 +111,31 @@
 </main>
 
 <footer class="foot">
-  <nav aria-label="Platforms">
-    {{FOOTER_LINKS}}
-  </nav>
-  <p>Save Video — watch &amp; keep your favourite clips.</p>
-  <p class="fine">Only save clips you have the right to keep. Save Video does not store your links or your files.</p>
+  <div class="foot-inner">
+    <div class="foot-brand">
+      <p class="foot-name"><a href="/">Save Video</a></p>
+      <p class="foot-tagline">Save Video — watch &amp; keep your favourite clips.</p>
+      <p class="fine">Only save clips you have the right to keep. Save Video does not store your links or your files.</p>
+    </div>
+    <nav class="foot-col foot-platforms" aria-label="Platforms">
+      <p class="foot-heading">Platforms</p>
+      <div class="foot-platform-grid">
+        {{FOOTER_LINKS}}
+      </div>
+    </nav>
+    <nav class="foot-col foot-company" aria-label="Company">
+      <p class="foot-heading">Company</p>
+      <a href="/about.html">About Us</a>
+      <a href="/contact.html">Contact Us</a>
+    </nav>
+    <nav class="foot-col foot-legal" aria-label="Legal">
+      <p class="foot-heading">Legal</p>
+      <a href="/privacy.html">Privacy Policy</a>
+      <a href="/terms.html">Terms of Service</a>
+      <a href="/disclaimer.html">Disclaimer</a>
+      <a href="/cookie-policy.html">Cookie Policy</a>
+    </nav>
+  </div>
 </footer>
 <script src="/app.js?v=speed1"></script>
 </body>

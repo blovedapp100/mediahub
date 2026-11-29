@@ -318,3 +318,132 @@ button.secondary:hover:not(:disabled) { box-shadow: none; background: var(--bord
 @media (prefers-reduced-motion: reduce) {
   * { animation-duration: .01ms !important; transition-duration: .01ms !important; }
 }
+
+/* === SAVE VIDEO FOOTER + FAQ REDESIGN — 2026-11-29 (style-only) === */
+/* FAQ accordion cards + dark-navy footer with column layout.
+   No content text changed: questions, answers, platform names, legal
+   labels, tagline and rights line are all verbatim from before.
+   Mobile-first: base styles are for phones; desktop via min-width. */
+
+/* --- FAQ: clean accordion cards (markup is already <details>/<summary>) --- */
+.card.faq details {
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  background: var(--surface);
+  box-shadow: var(--shadow);
+  padding: 0;
+  margin: 0 0 10px;
+  overflow: hidden;
+  /* Smooth open/close: animate the answer row 0fr <-> 1fr. Browsers
+     without grid-row animation simply snap open (no breakage). */
+  display: grid;
+  grid-template-rows: auto 0fr;
+  transition: grid-template-rows .3s ease, border-color .2s ease;
+}
+.card.faq details:last-child { margin-bottom: 0; }
+.card.faq details[open] { grid-template-rows: auto 1fr; border-color: var(--accent-2); }
+.card.faq summary {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  min-width: 0;
+  padding: 14px 16px;
+  cursor: pointer;
+  font-weight: 700;
+  font-size: 15px;
+  line-height: 1.4;
+  list-style: none;
+}
+.card.faq summary::-webkit-details-marker { display: none; }
+.card.faq summary::marker { content: ""; }
+.card.faq summary::after {
+  content: "";
+  flex: 0 0 auto;
+  width: 9px;
+  height: 9px;
+  margin-top: -4px;
+  border-right: 2px solid var(--accent);
+  border-bottom: 2px solid var(--accent);
+  transform: rotate(45deg);
+  transition: transform .25s ease;
+}
+.card.faq details[open] summary::after { transform: rotate(225deg); margin-top: 4px; }
+.card.faq details > p {
+  overflow: hidden;
+  min-height: 0;
+  margin: 0;
+  padding: 0 16px 16px;
+  color: var(--muted);
+  font-size: 14px;
+  line-height: 1.6;
+}
+
+/* --- Footer: dark navy, mobile-first column layout --- */
+/* Fixed navy + light text in BOTH light and dark mode; the header
+   dark-mode toggle is untouched and keeps working as before. */
+.foot {
+  background: #0f2440;
+  color: #c3d2e2;
+  text-align: left;
+  font-size: 14px;
+  line-height: 1.5;
+  padding: 36px 0 28px;
+  margin-top: 8px;
+}
+.foot .foot-inner {
+  max-width: 1080px;
+  margin: 0 auto;
+  padding: 0 20px;
+  display: grid;
+  gap: 28px;
+  grid-template-columns: minmax(0, 1fr);
+}
+.foot .foot-name { margin: 0 0 8px; font-size: 20px; font-weight: 800; letter-spacing: -.01em; }
+.foot .foot-name a { color: #fff; }
+.foot .foot-name a:hover { text-decoration: none; }
+.foot .foot-tagline { margin: 0 0 12px; color: #dbe6f2; font-size: 14px; }
+.foot .fine { margin: 0; color: #8ba3bc; font-size: 12px; line-height: 1.6; }
+.foot .foot-col { margin-bottom: 0; min-width: 0; }
+.foot .foot-heading {
+  margin: 0 0 10px;
+  color: #fff;
+  font-size: 13px;
+  font-weight: 800;
+  letter-spacing: .08em;
+  text-transform: uppercase;
+}
+.foot .foot-col a,
+.foot .foot-platform-grid a {
+  display: block;
+  padding: 4px 0;
+  color: #b9c9da;
+  font-size: 14px;
+  font-weight: 400;
+  overflow-wrap: anywhere;
+}
+.foot .foot-col a:hover,
+.foot .foot-platform-grid a:hover { color: #fff; text-decoration: underline; }
+.foot .foot-platform-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 2px 16px;
+}
+@media (min-width: 560px) {
+  .foot .foot-platform-grid { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+}
+@media (min-width: 900px) {
+  .foot .foot-inner {
+    grid-template-columns: minmax(0, 1.2fr) auto auto;
+    grid-template-areas:
+      "brand company legal"
+      "platforms platforms platforms";
+    column-gap: 40px;
+    row-gap: 32px;
+  }
+  .foot .foot-brand { grid-area: brand; }
+  .foot .foot-col.foot-company { grid-area: company; }
+  .foot .foot-col.foot-legal { grid-area: legal; }
+  .foot .foot-col.foot-platforms { grid-area: platforms; }
+  .foot .foot-platform-grid { grid-template-columns: repeat(6, minmax(0, 1fr)); }
+}
