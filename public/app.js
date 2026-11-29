@@ -604,8 +604,47 @@
       var parts = [];
       var got = 0;
       var started = Date.now(), lastReport = 0;
+      // Fetch the missing tail of a short read. 206: append the tail.
+      // 200 (Range ignored — bsky getBlob, dms.licdn.com): the whole
+      // file came back, so skip the bytes already held and keep the
+      // rest; stop reading once got === total. Shares ctrl/lastByteAt
+      // with the main fetch, so the watchdog stays honest; a stalled
+      // tail aborts the same way and returns false.
+      async function resumeTail() {
+        try {
+          var rr = await fetch(url, { headers: { Range: 'bytes=' + got + '-' }, referrerPolicy: 'no-referrer', signal: ctrl.signal });
+          if (!rr.ok || !rr.body) return false;
+          var rdr = rr.body.getReader();
+          var skip = (rr.status === 200) ? got : 0;
+          for (;;) {
+            var rd = await rdr.read();
+            if (rd.done) break;
+            if (!rd.value) continue;
+            lastByteAt = Date.now();
+            var v = rd.value;
+            if (skip >= v.byteLength) { skip -= v.byteLength; continue; }
+            if (skip > 0) { v = v.subarray(skip); skip = 0; }
+            parts.push(v);
+            got += v.byteLength;
+            if (got > total) return false;
+            if (got === total) { try { rdr.cancel(); } catch (e) {} break; }
+          }
+          return true;
+        } catch (e) { return false; }
+      }
+      // A truncated stream REJECTS the read (TypeError: terminated)
+      // instead of resolving done — verified with node fetch on a
+      // 96%-then-FIN stream, and the same shape as the live Bluesky
+      // 96% reset. Catch it here and fall through to the short-read
+      // resume below instead of throwing the bytes away; a watchdog
+      // abort lands here too, but the resume shares the aborted
+      // signal and fails at once, so the outcome is unchanged.
+      var readErr = null;
       for (;;) {
-        var read = await reader.read();
+        var read;
+        try {
+          read = await reader.read();
+        } catch (e) { readErr = e; break; }
         if (read.done) break;
         if (read.value) {
           lastByteAt = Date.now();
@@ -619,7 +658,15 @@
         }
       }
       if (!got) return false;
-      if (total && got !== total) return false; // short read: never save a broken file
+      if (readErr && !total) return false; // truncated, no size to verify against
+      if (total && got !== total) {
+        // Short read (Bluesky live: stream ends at ~96%): do NOT throw
+        // the bytes away — resume the missing tail once, then re-check.
+        // A still-incomplete file still returns false (never save a
+        // broken file); the legacy() retry then re-fetches from 0.
+        var tail = await resumeTail();
+        if (!tail || got !== total) return false;
+      }
       var blob = new Blob(parts, ctype ? { type: ctype } : undefined);
       if (!blob || !blob.size) return false;
       var a = document.createElement('a');
@@ -710,7 +757,16 @@
         })
         .catch(function () { return 0; });
       var rangeP = fetch(url, { headers: { Range: 'bytes=0-0' }, referrerPolicy: 'no-referrer', signal: ctrl.signal })
-        .then(function (r) { return r.status === 206; })
+        .then(function (r) {
+          // Cancel the probe body: some CDNs (bsky getBlob) ignore
+          // Range and answer 200 with the WHOLE file — without a
+          // cancel that 20 MB transfer runs in the background while
+          // the real download fetches the same file, contending for
+          // the same slow link (round-2 fix 2026-11-29).
+          var ok206 = r.status === 206;
+          try { if (r.body) r.body.cancel(); } catch (e) {}
+          return ok206;
+        })
         .catch(function () { return false; });
       return Promise.all([headP, rangeP]).then(function (both) {
         clearTimeout(timer);
@@ -2064,7 +2120,19 @@
             }).then(function (ok) {
               if (ok) { btn.textContent = 'Saved ✓'; reset(); }
               else if (currentClientSide && tries < 2) attempt();
-              else if (currentClientSide) openTab();
+              else if (currentClientSide) {
+                // Terminal failure on a client-side-only platform:
+                // openTab() plays the video in a new tab (the download
+                // attribute is ignored cross-origin) and the button
+                // silently resets — say so, instead of leaving the
+                // visitor to guess why no file arrived (round-2 fix
+                // 2026-11-29). openTab keeps the anchor click: it is
+                // proven to open the tab, while window.open's popup
+                // behaviour this late after the tap is unverified.
+                openTab();
+                btn.textContent = 'Opened in a new tab — if no file saved, download from that tab';
+                reset();
+              }
               else serverSave();
             });
           };
