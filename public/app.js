@@ -237,6 +237,18 @@
       // here; showPreviewPoster() below puts the new one back.
       var pp = playerWrap.querySelector('.plyr__poster');
       if (pp) pp.style.display = 'none';
+      // STALE-DURATION FIX (2026-11-29 round 3): Plyr keeps showing
+      // the PREVIOUS clip's duration (e.g. 04:20) until the new
+      // stream's loadedmetadata arrives — the live check saw the old
+      // 04:20 still sitting over the new 0:57 Bluesky clip before
+      // playback. Clear Plyr's time displays here, when the old
+      // preview is torn down; the new metadata repopulates them.
+      var _dur = playerWrap.querySelector('.plyr__time--duration');
+      if (_dur) _dur.textContent = '0:00';
+      var _cur = playerWrap.querySelector('.plyr__time--current');
+      if (_cur) _cur.textContent = '0:00';
+      var _seek = playerWrap.querySelector('input[data-plyr="seek"]');
+      if (_seek) { try { _seek.value = 0; } catch (e) {} }
     }
   }
 
@@ -604,15 +616,25 @@
       var parts = [];
       var got = 0;
       var started = Date.now(), lastReport = 0;
-      // Fetch the missing tail of a short read. 206: append the tail.
-      // 200 (Range ignored — bsky getBlob, dms.licdn.com): the whole
-      // file came back, so skip the bytes already held and keep the
-      // rest; stop reading once got === total. Shares ctrl/lastByteAt
-      // with the main fetch, so the watchdog stays honest; a stalled
-      // tail aborts the same way and returns false.
+      // The tail resume runs on its OWN AbortController with its own
+      // 20s stall watchdog + 60s first-byte cap (round-3 fix
+      // 2026-11-29): it used to share the main fetch's `ctrl`, so
+      // when the 20s watchdog aborted a STALLED stream, the resume
+      // fetch was born already-aborted and failed at once — the
+      // Bluesky 69%-then-reset live (the resume only ever helped a
+      // clean-FIN truncation). A stalled tail aborts the same way and
+      // returns false; the legacy() retry then re-fetches from 0.
       async function resumeTail() {
+        var rctrl = new AbortController();
+        var rLast = Date.now();
+        var rTtfb = setTimeout(function () { try { rctrl.abort(); } catch (e) {} }, 60000);
+        var rWatch = setInterval(function () {
+          if (Date.now() - rLast > 20000) { try { rctrl.abort(); } catch (e) {} }
+        }, 5000);
         try {
-          var rr = await fetch(url, { headers: { Range: 'bytes=' + got + '-' }, referrerPolicy: 'no-referrer', signal: ctrl.signal });
+          var rr = await fetch(url, { headers: { Range: 'bytes=' + got + '-' }, referrerPolicy: 'no-referrer', signal: rctrl.signal });
+          clearTimeout(rTtfb);
+          rLast = Date.now();
           if (!rr.ok || !rr.body) return false;
           var rdr = rr.body.getReader();
           var skip = (rr.status === 200) ? got : 0;
@@ -621,6 +643,7 @@
             if (rd.done) break;
             if (!rd.value) continue;
             lastByteAt = Date.now();
+            rLast = Date.now();
             var v = rd.value;
             if (skip >= v.byteLength) { skip -= v.byteLength; continue; }
             if (skip > 0) { v = v.subarray(skip); skip = 0; }
@@ -631,14 +654,16 @@
           }
           return true;
         } catch (e) { return false; }
+        finally { clearInterval(rWatch); clearTimeout(rTtfb); }
       }
       // A truncated stream REJECTS the read (TypeError: terminated)
       // instead of resolving done — verified with node fetch on a
       // 96%-then-FIN stream, and the same shape as the live Bluesky
       // 96% reset. Catch it here and fall through to the short-read
-      // resume below instead of throwing the bytes away; a watchdog
-      // abort lands here too, but the resume shares the aborted
-      // signal and fails at once, so the outcome is unchanged.
+      // resume below instead of throwing the bytes away. (A watchdog
+      // abort lands here too; the resume now runs on its own
+      // controller — round-3 fix — so a stalled stream can still be
+      // resumed instead of failing at once.)
       var readErr = null;
       for (;;) {
         var read;
@@ -2078,11 +2103,53 @@
         // second save of the same name in this session gets " (2)".
         // (serverSave sends only the title as `t`; the server names it.)
         var fname = uniqueFileName(fileTitle(), f.ext);
+        // Server save through a hidden iframe (round-3 fix 2026-11-29):
+        // the old top-level navigation (window.location.href) gave the
+        // visitor NO feedback while the server relay worked (a YT-A /
+        // ssstik re-resolve takes 10-30s to first byte), reset the
+        // button to "Save" after 3s — so a second tap looked like the
+        // first did nothing — and that second tap ABORTED the first
+        // download (a new top-level navigation cancels the pending
+        // one). Worse, when /api/save errored, the page itself was
+        // replaced by the error JSON and the results were lost. An
+        // iframe navigation downloads exactly the same way without
+        // touching the page: the button stays "Saving…" (disabled, so
+        // it cannot be double-tapped) until the download starts
+        // (iframe load) or a 120s cap, and a same-origin error page
+        // is read and shown instead of losing the results.
         var serverSave = function () {
-          window.location.href = (currentInfoOrigin || '') + '/api/save?url=' + encodeURIComponent(currentUrl) +
+          btn.textContent = 'Saving…';
+          var saveUrl = (currentInfoOrigin || '') + '/api/save?url=' + encodeURIComponent(currentUrl) +
             '&formatId=' + encodeURIComponent(f.id) +
             '&t=' + encodeURIComponent(fileTitle());
-          reset();
+          var frame = document.createElement('iframe');
+          frame.style.display = 'none';
+          var settled = false;
+          var cap = setTimeout(function () {
+            if (!settled) { settled = true; btn.disabled = false; btn.textContent = 'Save'; }
+          }, 120000);
+          frame.onload = function () {
+            if (settled) return;
+            settled = true;
+            clearTimeout(cap);
+            var err = '';
+            try {
+              var doc = frame.contentDocument || (frame.contentWindow && frame.contentWindow.document);
+              var txt = doc && doc.body ? (doc.body.textContent || '') : '';
+              if (txt && txt.indexOf('"error"') !== -1) { try { err = JSON.parse(txt).error || ''; } catch (e) {} }
+            } catch (e) { /* cross-origin backup origin, or the download started: not an error page */ }
+            if (err) {
+              try { frame.remove(); } catch (e2) {}
+              btn.disabled = false;
+              btn.textContent = err.length > 60 ? err.slice(0, 60) + '…' : err;
+              return;
+            }
+            setTimeout(function () { try { frame.remove(); } catch (e3) {} }, 10000);
+            btn.textContent = 'Saved ✓';
+            reset();
+          };
+          document.body.appendChild(frame);
+          frame.src = saveUrl;
         };
         // Open the file in a new tab with NO Referer (same reason as
         // downloadDirect). Used for files too big to hold in memory,
