@@ -8003,6 +8003,18 @@ app.get('/api/save', rateLimit('save', 10, 60000), async (req, res) => {
           ? rawForSave.formats.find((f) => f && f.url) : null)
       : null;
     if (saveFmt && isRedirectSafeUrl(saveFmt.url)) {
+      // BANDWIDTH FIX (2026-11-29, user decision): YouTube chain-merged
+      // downloads (yd-*) go DIRECT (302) instead of the title relay —
+      // Render's free bandwidth is nearly exhausted (reset 1 Dec) and
+      // the relay passes every byte through this server. The visitor's
+      // browser fetches the already-merged file straight from
+      // ytdownloader.tech, so no bytes pass through here. Trade-off
+      // (accepted by the user): the filename is the CDN's own name, not
+      // the original video title. Other formats keep the title relay.
+      // Previews never reach here (the branch requires !isPreview).
+      if (formatId.startsWith('yd-')) {
+        return res.redirect(302, saveFmt.url);
+      }
       // ORIGINAL TITLE (2026-11-26, user decision — title name wins over
       // the fast 302): a bare 302 hands the browser the CDN's filename
       // (ssstik.io_....mp4, video.mp4, Instagram.mp4), so the title
@@ -8148,6 +8160,13 @@ app.get('/api/save', rateLimit('save', 10, 60000), async (req, res) => {
     // currently 360p-only) — say so plainly instead of redirecting
     // the visitor to YT-A's error JSON.
     if (!streamUrl) return res.status(502).json({ error: formatId.startsWith('yd-') ? 'That quality is not available for this video right now. Please try 360p instead.' : 'This clip is not available right now. Please try again.' });
+    // BANDWIDTH FIX (2026-11-29, user decision): YouTube chain-merged
+    // (yd-*) downloads go DIRECT (302) — same reason as the first
+    // branch above. Previews never redirect (the <video> element cannot
+    // play ytdownloader.tech cross-origin, so preview keeps the relay).
+    if (formatId.startsWith('yd-') && !isPreview && isRedirectSafeUrl(streamUrl)) {
+      return res.redirect(302, streamUrl);
+    }
     const ext = formatId === 'fa-audio' || formatId === 'sr-audio' || formatId === 'sc-mp3' ? 'mp3' : formatId === 'ch-audio' || formatId === 'yd-audio' ? 'm4a' : 'mp4';
     // VK / OK.ru (step 15h): full Chrome UA — the bare UA gets a 400.
     const saveUa = (formatId.startsWith('vk-') || formatId.startsWith('ok-'))
