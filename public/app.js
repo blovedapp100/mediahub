@@ -570,14 +570,27 @@
     // (the timer resets on every chunk).
     var ctrl = new AbortController();
     var lastByteAt = Date.now();
-    var watchdog = setInterval(function () {
-      if (Date.now() - lastByteAt > 20000) { try { ctrl.abort(); } catch (e) {} }
-    }, 5000);
+    var watchdog = null;
+    // TTFB is not a stall (2026-11-29, CORRECTED after unit test): the
+    // 20s watchdog must only start AFTER headers arrive. Starting it
+    // before fetch() aborts a healthy slow-first-byte download at 20s,
+    // because the interval fires while fetch() is still awaiting headers
+    // and a reset after the await never runs. A separate 60s cap bounds
+    // a fetch that never answers at all.
+    var ttfbTimer = setTimeout(function () { try { ctrl.abort(); } catch (e) {} }, 60000);
+    var startWatchdog = function () {
+      watchdog = setInterval(function () {
+        if (Date.now() - lastByteAt > 20000) { try { ctrl.abort(); } catch (e) {} }
+      }, 5000);
+    };
     try {
       // No Referer: some file hosts refuse a request that carries
       // another site's Referer, even though the file itself is public.
       // Sending no Referer makes the same URL answer.
       var r = await fetch(url, { referrerPolicy: 'no-referrer', signal: ctrl.signal });
+      clearTimeout(ttfbTimer);
+      lastByteAt = Date.now();
+      startWatchdog();
       if (!r.ok || !r.body) return false;
       // Stream it (instead of one r.blob()) so the button can show real
       // MB/s + % while it downloads. Content-Length is a CORS-safelisted
@@ -620,6 +633,7 @@
       return false;
     } finally {
       clearInterval(watchdog);
+      clearTimeout(ttfbTimer);
     }
   }
 
@@ -2036,13 +2050,25 @@
         // platforms, where there IS no server save: the browser then
         // opens the file itself in a new tab.
         var legacy = function () {
-          downloadDirect(f.url, fname, function (done, total, bps) {
-            btn.textContent = progressText(done, total, bps);
-          }).then(function (ok) {
-            if (ok) { btn.textContent = 'Saved ✓'; reset(); }
-            else if (currentClientSide) openTab();
-            else serverSave();
-          });
+          // RETRY (2026-11-29): a transient stall on a client-side-only
+          // platform used to end in openTab() at once - and the download
+          // attribute is ignored cross-origin, so the video just plays
+          // in a new tab and no file is delivered. One automatic
+          // re-attempt first; only then openTab(). (Snapchat's manual
+          // retry on 29 Nov proved transient stalls clear.)
+          var tries = 0;
+          var attempt = function () {
+            tries++;
+            downloadDirect(f.url, fname, function (done, total, bps) {
+              btn.textContent = progressText(done, total, bps);
+            }).then(function (ok) {
+              if (ok) { btn.textContent = 'Saved ✓'; reset(); }
+              else if (currentClientSide && tries < 2) attempt();
+              else if (currentClientSide) openTab();
+              else serverSave();
+            });
+          };
+          attempt();
         };
         if (f.url && !f.serverOnly) {
           // Fast path first: parallel chunked download with live speed
