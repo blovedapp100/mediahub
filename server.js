@@ -2424,6 +2424,8 @@ async function peertubeApiInfo(url, timeoutMs) {
       put(h, { id: 'pt-' + h + 'p', label: h + 'p', ext: 'mp4', hasAudio: true,
         filesize: Number(f.size) || 0, note: 'With sound',
         _m3u8: pl.playlistUrl,
+        _variantFile: f.fileUrl,
+        _variantCombined: !hasSeparateAudio,
         // yt-dlp names raw-master variants by bitrate (1778), NOT by
         // resolution — '1080p+bestaudio' is "format not available".
         // The height filter selects the right variant (verified by -F
@@ -2451,9 +2453,19 @@ async function peertubeApiInfo(url, timeoutMs) {
   // instances show a static thumbnail with player chrome that never
   // plays (live-verified 2026-11-27).
   const directs = formats.filter((f) => f.url);
-  const previewUrl = directs.length ? directs[directs.length - 1].url : '';
+  const smallest = formats[formats.length - 1];
+  // FRAMATUBE PREVIEW FIX (2026-11-29): when the smallest format is a
+  // COMBINED HLS variant (audio+video in one file), its fileUrl is a
+  // plain playable mp4 - use it directly. The ffmpeg relay of the
+  // master m3u8 maps ALL variants into one 10-stream file, so the
+  // browser shows total 0:02 then spins (live-verified). Split-A/V
+  // instances (echelon) keep the relay: their variant files are
+  // video-only and would preview silent.
+  const previewUrl = directs.length ? directs[directs.length - 1].url
+    : (smallest && smallest._variantCombined && smallest._variantFile ? smallest._variantFile : '');
   const previewStream = !previewUrl
     ? previewRelayUrl(url, formats[formats.length - 1].id, j.name) : '';
+  for (const f of formats) { delete f._variantFile; delete f._variantCombined; }
   return {
     title: j.name || 'PeerTube video',
     thumbnail: thumb,
@@ -3504,7 +3516,13 @@ async function ytdlpInfoWithFallbacks(url, opts = {}) {
       // first), so the WARP pass loses no geo coverage. The SYNC path
       // keeps the WARP pass (bounded by the 25s cap).
       if (pi === 1 && !fastPartial) return null;
-      for (const args of clients) {
+      // ANDROID CAP (2026-11-29): android measured 14-20s on throttled
+      // egress (2026-11-28) vs the 9s/12s pass caps, so Shorts (and any
+      // slow android answer) was hard-killed on both passes before it
+      // could fire ownDegradedP. 20s still lands inside the 25s sync
+      // cap; mirrors/YT-A race in parallel so a fast mirror still wins.
+      for (let ci = 0; ci < clients.length; ci++) {
+        const args = clients[ci];
         // The lookup already answered (a fast partial side settled the
         // race): do not start another client for it — the in-flight
         // client still runs to its own cap, but nothing new spawns.
@@ -3522,7 +3540,7 @@ async function ytdlpInfoWithFallbacks(url, opts = {}) {
           // answers later. The yt-dlp process keeps running in the
           // background in that case and is killed by its own timeout.
           const raced = await Promise.race([
-            ytdlpJson(url, pass.timeout, args, pass.allowProxy).then((info) => ({ info })),
+            ytdlpJson(url, ci === 0 ? 20000 : pass.timeout, args, pass.allowProxy).then((info) => ({ info })),
             geoWatch.then(() => ({ geo: true })),
           ]);
           if (raced.geo) geoThrow();
@@ -3631,7 +3649,7 @@ async function ytdlpInfoWithFallbacks(url, opts = {}) {
       if (geoProbeBlocked) geoThrow();
       try {
         const raced = await Promise.race([
-          ytdlpJson(url, 12000, ['--extractor-args', 'youtube:player_client=android'], allowProxy).then((info) => ({ info })),
+          ytdlpJson(url, 20000, ['--extractor-args', 'youtube:player_client=android'], allowProxy).then((info) => ({ info })),
           geoWatch.then(() => ({ geo: true })),
         ]);
         if (raced.geo) geoThrow();
