@@ -446,6 +446,7 @@
     ['framatube.org', 'PeerTube'],
     ['vk.com', 'VK'],
     ['vkvideo.ru', 'VK'],
+    ['vk.ru', 'VK'],
     ['ok.ru', 'OK.ru'],
     ['kick.com', 'Kick'],
     ['dailymotion.com', 'Dailymotion'],
@@ -724,6 +725,35 @@
       clearTimeout(ttfbTimer);
     }
   }
+
+  // ---- fallback tab (start) -----------------------------------------
+  // A new tab opened by a synthetic anchor click is popup-blocked once
+  // the click's transient activation (Chrome: ~5s) has expired — and
+  // the clientSide fallback runs minutes after the tap (slow fetch +
+  // 20s watchdog + 3s delayed retry), so on 2026-12-01 X / Bluesky /
+  // Pinterest / Twitch all ended in the persistent fallback message
+  // with NO tab actually opening. The fix is to open the tab
+  // synchronously inside the click itself, while activation is
+  // present, and only navigate it if the direct download fails; on
+  // success it is closed again. (A fast fail used to open the tab —
+  // Pinterest did on 2026-11-29 — because it still fell inside the
+  // activation window; only slow fails were broken.)
+  function preopenSaveTab() {
+    try {
+      var t = window.open('about:blank', '_blank');
+      return t || null;
+    } catch (e) { return null; }
+  }
+  function navigateSaveTab(tab, url) {
+    try {
+      if (tab && !tab.closed) { tab.location.href = url; return true; }
+    } catch (e) {}
+    return false;
+  }
+  function closeSaveTab(tab) {
+    try { if (tab && !tab.closed) tab.close(); } catch (e) {}
+  }
+  // ---- fallback tab (end) -------------------------------------------
 
   // ---- fast download (start) -------------------------------------------
   // Maximum-speed download for direct CDN links: split the file into
@@ -2119,6 +2149,13 @@
         // second save of the same name in this session gets " (2)".
         // (serverSave sends only the title as `t`; the server names it.)
         var fname = uniqueFileName(fileTitle(), f.ext);
+        // Pre-open the fallback tab NOW (synchronous, inside the tap —
+        // see preopenSaveTab): only the clientSide direct path can end
+        // in openTab(), and by then the tap's activation is long gone.
+        // On success the blank tab is closed again; on terminal
+        // failure it is navigated to the file. No tab is opened for
+        // the server-save path (it never needs one).
+        var saveTab = (f.url && !f.serverOnly && currentClientSide) ? preopenSaveTab() : null;
         // Server save through a hidden iframe (round-3 fix 2026-11-29):
         // the old top-level navigation (window.location.href) gave the
         // visitor NO feedback while the server relay worked (a YT-A /
@@ -2196,15 +2233,16 @@
           // platform used to end in openTab() at once - and the download
           // attribute is ignored cross-origin, so the video just plays
           // in a new tab and no file is delivered. One automatic
-          // re-attempt first; only then openTab(). (Snapchat's manual
-          // retry on 29 Nov proved transient stalls clear.)
+          // re-attempt first; only then the pre-opened tab is navigated
+          // (openTab() as a last resort — see preopenSaveTab).
+          // (Snapchat's manual retry on 29 Nov proved transient stalls clear.)
           var tries = 0;
           var attempt = function () {
             tries++;
             downloadDirect(f.url, fname, function (done, total, bps) {
               btn.textContent = progressText(done, total, bps);
             }).then(function (ok) {
-              if (ok) { btn.textContent = 'Saved ✓'; reset(); }
+              if (ok) { closeSaveTab(saveTab); btn.textContent = 'Saved ✓'; reset(); }
               // DELAYED RETRY (round-4): a fast fail (fetch rejected /
               // HTTP error / zero bytes) is usually a transient egress
               // refusal — re-attempting at once hits the same refusal,
@@ -2215,20 +2253,22 @@
               else if (currentClientSide && tries < 2) setTimeout(attempt, 3000);
               else if (currentClientSide) {
                 // Terminal failure on a client-side-only platform:
-                // openTab() plays the video in a new tab (the download
-                // attribute is ignored cross-origin) and the button
-                // silently resets — say so, instead of leaving the
-                // visitor to guess why no file arrived (round-2 fix
-                // 2026-11-29). openTab keeps the anchor click: it is
-                // proven to open the tab, while window.open's popup
-                // behaviour this late after the tap is unverified.
+                // the video plays in a new tab (the download attribute
+                // is ignored cross-origin) — say so, instead of
+                // leaving the visitor to guess why no file arrived
+                // (round-2 fix 2026-11-29). Navigate the tab
+                // pre-opened in the tap (see preopenSaveTab): it is
+                // still open, so this always works; only when there is
+                // no such tab (popup blocked even the gesture open)
+                // fall back to the anchor click, which may itself be
+                // blocked this late after the tap.
                 // PERSISTENT MESSAGE (round-4): the old 3s reset made
                 // a fast fail invisible — any observer checking later
                 // saw a plain "Save" button and concluded nothing had
                 // happened (Bluesky live 13:02: zero bytes, <15s
                 // reset, no "Saved ✓", no file). Keep the message on
                 // the button until the next click; only re-enable it.
-                openTab(true);
+                if (!navigateSaveTab(saveTab, f.url)) openTab(true);
                 btn.textContent = 'Opened in a new tab — if no file saved, download from that tab' + (downloadDirect.lastFail ? ' (' + downloadDirect.lastFail + ')' : '');
                 setTimeout(function () { btn.disabled = false; }, 3000);
               }
@@ -2245,8 +2285,8 @@
           // never goes through a whole-file fetch: it opens in a tab
           // (client-side-only) or takes the server stream instead.
           tryFastDownload(f, data.formats, fname, btn).then(function (res) {
-            if (res === 'saved') { btn.textContent = 'Saved ✓'; reset(); }
-            else if (res === 'toobig') { if (currentClientSide) openTab(); else serverSave(); }
+            if (res === 'saved') { closeSaveTab(saveTab); btn.textContent = 'Saved ✓'; reset(); }
+            else if (res === 'toobig') { if (currentClientSide) { if (!navigateSaveTab(saveTab, f.url)) openTab(); else reset(); } else serverSave(); }
             else legacy();
           });
           return;
