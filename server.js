@@ -175,7 +175,7 @@ const ALLOWED_HOSTS = [
   // VK + OK.ru (step 15): the server only ever reads these links'
   // INFO via yt-dlp — the file itself is downloaded by the SERVER
   // through /api/save (IP-bound URLs), never by the visitor's browser.
-  'vk.com', 'www.vk.com', 'vkvideo.ru', 'www.vkvideo.ru',
+  'vk.com', 'www.vk.com', 'vkvideo.ru', 'www.vkvideo.ru', 'vk.ru', 'www.vk.ru',
   'ok.ru', 'www.ok.ru',
   'soundcloud.com', 'www.soundcloud.com', 'm.soundcloud.com',
   'mixcloud.com', 'www.mixcloud.com',
@@ -322,7 +322,7 @@ function clientSideKey(url) {
     if (h === 'vimeo.com' || h.endsWith('.vimeo.com')) return 'vimeo';
     if (h === 'streamable.com' || h.endsWith('.streamable.com')) return 'streamable';
     if (h === 'kick.com' || h.endsWith('.kick.com')) return 'kick';
-    if (h === 'vk.com' || h.endsWith('.vk.com') || h === 'vkvideo.ru' || h.endsWith('.vkvideo.ru')) return 'vk';
+    if (h === 'vk.com' || h.endsWith('.vk.com') || h === 'vkvideo.ru' || h.endsWith('.vkvideo.ru') || h === 'vk.ru' || h.endsWith('.vk.ru')) return 'vk';
     if (h === 'ok.ru' || h.endsWith('.ok.ru')) return 'ok';
     if (h === 'haokan.baidu.com' || h.endsWith('.haokan.baidu.com')) return 'haokan';
     if (h === 'pearvideo.com' || h.endsWith('.pearvideo.com')) return 'pear';
@@ -1761,6 +1761,34 @@ async function twitchClipInfo(url, timeoutMs) {
   return { title: clip.title || '', formats };
 }
 
+// NPF video URL out of a post's regular-body HTML: a native video in a
+// regular (text) post has no video-player field — the video is an NPF
+// block in a data-npf='{"type":"video",...,"media":{"url":"...mov"}}'
+// attribute. Brace-count from the data-npf=' so the nested objects
+// (media, poster) parse correctly; a regex cannot match them.
+function npfVideoUrl(html) {
+  const at = String(html || '').indexOf("data-npf='");
+  if (at < 0) return null;
+  const start = at + "data-npf='".length;
+  if (html[start] !== '{') return null;
+  let depth = 0;
+  let i = start;
+  for (; i < html.length; i++) {
+    const c = html[i];
+    if (c === '{') depth++;
+    else if (c === '}') { depth--; if (!depth) break; }
+  }
+  if (depth !== 0) return null;
+  let npf;
+  try { npf = JSON.parse(html.slice(start, i + 1)); } catch { return null; }
+  if (!npf || npf.type !== 'video') return null;
+  // The rendition the post itself plays (media.url — s720 here) first:
+  // on the probe post it is 720x1280 while the original (url) is only
+  // 480x852, and it is also the file yt-dlp resolves for the post.
+  const u = (npf.media && npf.media.url && String(npf.media.url)) || (npf.url && String(npf.url)) || '';
+  return /^https?:\/\/[^"'\s]+\.(mp4|mov)(\?[^"'\s]*)?$/i.test(u) ? u : null;
+}
+
 // Tumblr — public api/read/json (no key). The canonical post page 403s
 // from datacenter IPs but the read API answers 200 with the mp4 in the
 // post's video-player embed (3,218,299 B, h264 480x852 on the probe).
@@ -1776,11 +1804,30 @@ async function tumblrReadInfo(url, timeoutMs) {
   if (!post) return null;
   const player = post['video-player'] || post['video-player-500'] || '';
   const src = String(player).match(/<source src="([^"]+\.mp4)"/);
-  if (!src) return null;
   const caption = String(post['video-caption'] || '').replace(/<[^>]+>/g, '').slice(0, 200);
+  if (src) {
+    return {
+      title: caption || '',
+      previewUrl: src[1],
+      formats: [{ id: 'tb-video', label: 'Video', ext: 'mp4', url: src[1] }],
+    };
+  }
+  // Regular (text) post carrying a native video (2026-12-01: rongzhi
+  // 834596630340730880 — "A long search"): no video-player field at
+  // all, so the old code returned null and the post fell through to
+  // yt-dlp, whose single .mov format buildDirectFormats drops (ext mov
+  // not allowed) — 0 formats. The NPF video's file is a real h264+aac
+  // MP4 (Content-Type video/mp4, 3,151,450 B, 720x1280, 18.1s verified)
+  // that just happens to be named .mov; it is returned as tb-video
+  // with ext mp4, the same shape as the video-player branch, plus
+  // previewUrl so the player can attempt it (the client falls back to
+  // the still image when a stream cannot play).
+  const npfUrl = npfVideoUrl(String(post['regular-body'] || ''));
+  if (!npfUrl) return null;
   return {
     title: caption || '',
-    formats: [{ id: 'tb-video', label: 'Video', ext: 'mp4', url: src[1] }],
+    previewUrl: npfUrl,
+    formats: [{ id: 'tb-video', label: 'Video', ext: 'mp4', url: npfUrl }],
   };
 }
 
@@ -2118,14 +2165,17 @@ async function soundcloudInfo(url, timeoutMs) {
     const info = res && res.info;
     const fmts = (info && info.formats) || [];
     const audio = [];
+    const audioHls = new Set(); // ids whose kept format is an HLS transcoding
     for (const f of fmts) {
       if (!f || !f.url) continue;
       const v = f.vcodec && f.vcodec !== 'none';
       const a = f.acodec && f.acodec !== 'none';
       if (v || !a) continue;
       const abr = Math.round(f.abr || 0);
-      audio.push({
-        id: abr ? 'sc-' + abr + 'k' : 'sc-audio',
+      const id = abr ? 'sc-' + abr + 'k' : 'sc-audio';
+      const isHls = String(f.protocol || '').toLowerCase().includes('m3u8');
+      const entry = {
+        id,
         label: abr ? 'Audio ' + abr + 'k' : 'Audio',
         ext: (f.ext || 'm4a').toLowerCase(),
         hasAudio: true,
@@ -2133,7 +2183,20 @@ async function soundcloudInfo(url, timeoutMs) {
         note: 'Sound only',
         // NO url: this is an HLS manifest, not a file (see header).
         _ytid: String(f.format_id),
-      });
+      };
+      // One row per bitrate (2026-12-01): yt-dlp can list the same
+      // bitrate twice (two 128k transcodings) — the rows are then
+      // identical ("Audio 128k, Sound only · 469 KB" twice). When a
+      // duplicate arrives, keep the HLS one: the HLS transcoding is
+      // the full stream, while a progressive mp3 at the same bitrate
+      // can be the 30s preview.
+      const at = audio.findIndex((x) => x.id === id);
+      if (at >= 0) {
+        if (isHls && !audioHls.has(id)) { audio[at] = entry; audioHls.add(id); }
+        continue;
+      }
+      if (isHls) audioHls.add(id);
+      audio.push(entry);
     }
     if (audio.length) {
       audio.sort((x, y) => {
@@ -2672,7 +2735,7 @@ async function worldcSaveSpec(url, formatId) {
 
 // VK progressive mp4s: format_id url144..url1080, protocol https.
 async function vkInfo(url, timeoutMs) {
-  const m = url.match(/(?:vk\.com|vkvideo\.ru)\/(?:video|clip)(-?\d+_\d+)/i);
+  const m = url.match(/(?:vk\.com|vkvideo\.ru|vk\.ru)\/(?:video|clip)(-?\d+_\d+)/i);
   if (!m) return null;
   let info = null;
   try {
